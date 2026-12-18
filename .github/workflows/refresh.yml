@@ -17,11 +17,32 @@ concurrency:
 
 jobs:
   stage:
+    # Fail closed until the provider terms and the exact public fields are verified.
+    if: vars.PUBLIC_V1_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 9
     outputs:
       source_sha: ${{ steps.pin.outputs.sha }}
     steps:
+      - name: Confirm documented rights before staging any public data
+        env:
+          RIGHTS_JSON: ${{ secrets.PUBLIC_V1_RIGHTS_JSON }}
+        run: |
+          python - <<'PY'
+          import json, os
+          try:
+              rights = json.loads(os.environ.get("RIGHTS_JSON", ""))
+          except (ValueError, TypeError):
+              raise SystemExit("Public data rights are not documented")
+          required = {"code", "name", "market", "rank", "score", "areas", "short_term"}
+          fields = rights.get("fields")
+          reference = rights.get("reference")
+          if (rights.get("approved") is not True
+              or rights.get("destination") != os.environ["GITHUB_REPOSITORY"]
+              or not isinstance(fields, list) or set(fields) != required
+              or not isinstance(reference, str) or not reference.strip()):
+              raise SystemExit("Public data rights do not cover this destination and payload")
+          PY
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
