@@ -1,0 +1,115 @@
+name: Refresh Public V1 screener
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh.yml', 'scripts/**', 'index.html']
+  schedule:
+    - cron: '22,39,52 22 * * 1-5'
+    - cron: '20 5 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-public-v1
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    outputs:
+      source_sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ykvic1/korean-stock-screener
+          ref: main
+          path: operating
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*.py
+            /requirements.txt
+            /scripts/audit_operational_publication.cjs
+            /docs/*.js
+            /docs/data.json
+            /docs/v3-operational-research-scores.*
+            /docs/v3-rank-history.json
+            /docs/v3-regular-close-prices.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r operating/requirements.txt 'exchange-calendars==4.13.1'
+      - id: pin
+        run: |
+          echo "sha=$(git -C operating rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python scripts/stage-public-ranks.py operating "$RUNNER_TEMP/published"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approved-public-files
+          path: ${{ runner.temp }}/published
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: approved-public-files
+          path: ${{ runner.temp }}/published
+      - name: Validate the public payload and preserve the latest successful date
+        run: python scripts/check-public-ranks.py "$RUNNER_TEMP/published/ranks.json" ranks.json
+      - name: Publish after confirming the source snapshot did not change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.stage.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          source=ykvic1/korean-stock-screener
+          for ref in "$SOURCE_SHA" main; do
+            tree=$(gh api "repos/$source/git/trees/$ref" --jq '.tree[] | select(.path=="docs").sha')
+            gh api "repos/$source/git/trees/$tree" --jq '.tree[] | select(.path | IN("data.json","v3-operational-research-scores.json","v3-operational-research-scores.csv","v3-rank-history.json","v3-regular-close-prices.json","short-term.js")) | [.path,.sha] | @tsv' > "$RUNNER_TEMP/$ref.blobs"
+          done
+          cmp "$RUNNER_TEMP/$SOURCE_SHA.blobs" "$RUNNER_TEMP/main.blobs"
+          cmp index.html "$RUNNER_TEMP/published/index.html"
+          cp "$RUNNER_TEMP/published/ranks.json" ranks.json
+          if ! git diff --quiet -- ranks.json; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- ranks.json
+            git commit -m 'Refresh verified Public V1 rankings'
+            git push origin HEAD:main
+          fi
+          url="https://ykvic1.github.io/screener/"
+          if curl -fsS --max-time 15 "$url/ranks.json?check=$GITHUB_RUN_ID" -o "$RUNNER_TEMP/live-ranks.json" &&
+             curl -fsS --max-time 15 "$url?check=$GITHUB_RUN_ID" -o "$RUNNER_TEMP/live-index.html" &&
+             cmp -s ranks.json "$RUNNER_TEMP/live-ranks.json" &&
+             cmp -s index.html "$RUNNER_TEMP/live-index.html"; then
+            exit 0
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+          for attempt in {1..10}; do
+            if curl -fsS --max-time 15 "$url/ranks.json?run=$GITHUB_RUN_ID-$attempt" -o "$RUNNER_TEMP/live-ranks.json" &&
+               curl -fsS --max-time 15 "$url?run=$GITHUB_RUN_ID-$attempt" -o "$RUNNER_TEMP/live-index.html" &&
+               cmp -s ranks.json "$RUNNER_TEMP/live-ranks.json" &&
+               cmp -s index.html "$RUNNER_TEMP/live-index.html"; then
+              echo 'Public HTML and rankings verified on Pages' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
